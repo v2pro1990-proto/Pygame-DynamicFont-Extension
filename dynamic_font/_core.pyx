@@ -714,7 +714,7 @@ def get_harfbuzz_version():
 
 
 cpdef get_engine_version(bint include_cython=False):
-    cdef unsigned char hex_bytes[18]
+    cdef unsigned char hex_bytes[17]
     hex_bytes[0] = 0x76
     hex_bytes[1] = 0x31
     hex_bytes[2] = 0x2e
@@ -724,15 +724,14 @@ cpdef get_engine_version(bint include_cython=False):
     hex_bytes[6] = 0x2e
     hex_bytes[7] = 0x31
     hex_bytes[8] = 0x2d
-    hex_bytes[9] = 0x70
-    hex_bytes[10] = 0x72
-    hex_bytes[11] = 0x65
-    hex_bytes[12] = 0x76
-    hex_bytes[13] = 0x69
-    hex_bytes[14] = 0x65
-    hex_bytes[15] = 0x77
-    hex_bytes[16] = 0x32
-    hex_bytes[17] = 0x00
+    hex_bytes[9] = 0x72
+    hex_bytes[10] = 0x65
+    hex_bytes[11] = 0x6c
+    hex_bytes[12] = 0x65
+    hex_bytes[13] = 0x61
+    hex_bytes[14] = 0x73
+    hex_bytes[15] = 0x65
+    hex_bytes[16] = 0x00
     cdef str version = bytes(hex_bytes).decode('utf-8')
 
     if not include_cython:
