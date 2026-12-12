@@ -1,3 +1,35 @@
+# 🩹 What's New in v1.2.4.1 Patch
+
+## 🐞 Bug Fixes
+
+The Rich Text parser now restores the surrounding style when an inner tag
+closes. It also supports `noeffect` to display tag syntax literally.
+
+- **Nested tags.** Inner tags inherit formatting they do not override. When an
+  inner tag closes, the outer tag's size, color, face, and antialiasing resume.
+- **Literal tags with `noeffect`.** Use `<noeffect={...}>` to display Rich Text
+  syntax as plain text within the active style. The parser also supports the
+  `noeffect={...}` prefix and the `<{noeffect}...={...}>` inline form.
+
+![DynamicFont v1.2.4 and v1.2.4.1 render the same two Rich Text inputs side by side](docs/v1.2.4.1/rich_text_parser.png)
+
+[Demo source](docs/v1.2.4.1/make_demo.py)
+
+- **Linux wheels: libpng 1.6.44 built in.** They used to carry the build
+  image's system libpng 1.5.13 (from 2012) as a separate `.so`; libpng is now
+  built from source and linked statically, the same version as the Windows and
+  macOS wheels.
+- **Smaller Linux wheels.** The Linux extension no longer carries debug
+  information (it was about 3× the size of the macOS one).
+- Build warnings cleaned up (MSVC `C4244` ×3, an unused variable in the tag
+  parser).
+- CI: Linux jobs pinned to Ubuntu 24.04 ahead of GitHub's switch to Ubuntu 26;
+  the ARM smoke test now installs Linux's Noto Color Emoji so emoji go through
+  the CBDT (PNG) path too, and prints a pixel-font checksum to compare across
+  machines.
+
+---
+
 # 🏮 What's New in v1.2.4 — Mid-Autumn Update
 
 ![DynamicFont v1.2.4 — Mid-Autumn Update](docs/v1.2.4/00_banner.png)

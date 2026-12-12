@@ -15,7 +15,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "dynamic-font"
-version = "1.2.4"
+version = "1.2.4.1"
 description = "High-performance multi-script text/emoji rendering engine (Cython + embedded FreeType) for pygame"
 readme = "README.md"
 requires-python = ">=3.8"
@@ -74,12 +74,19 @@ manylinux-i686-image = "manylinux2014"
 # same VER-2-13-3 tag used by build_all.bat) compiles clean and provides
 # FT_COLOR_H, confirmed by successfully compiling the real _core.c against
 # it after the system FreetType's version had failed on that exact symbol.
-before-all = "(dnf install -y cmake git libpng-devel zlib-devel || yum install -y cmake git libpng-devel zlib-devel || (apt-get update && apt-get install -y cmake git libpng-dev zlib1g-dev)) && git clone -b VER-2-13-3 --depth 1 https://github.com/freetype/freetype.git /tmp/freetype_src && cmake -B /tmp/freetype_src/build -S /tmp/freetype_src -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DFT_REQUIRE_ZLIB=ON -DFT_REQUIRE_PNG=ON && cmake --build /tmp/freetype_src/build -j4 && cmake --install /tmp/freetype_src/build && cmake -S {project}/hbsb -B /tmp/hbsb_build -DCMAKE_BUILD_TYPE=Release && cmake --build /tmp/hbsb_build -j4"
+# libpng 1.6.44 and FreeType are built from source as STATIC libraries into
+# /tmp/linuxdeps (setup.py links them via DYNFONT_DEPS_PREFIX, like macOS):
+# the system libpng-devel on manylinux2014 is libpng 1.5.13 (2012), which
+# auditwheel used to bundle as a separate .so. FreeType's optional bzip2 /
+# brotli / HarfBuzz support is switched off — a static FreeType built against
+# them would leave symbols the extension doesn't link (Python loads it with
+# RTLD_NOW, so import would fail); DynamicFont needs only zlib + libpng.
+before-all = "(dnf install -y cmake git zlib-devel || yum install -y cmake git zlib-devel || (apt-get update && apt-get install -y cmake git zlib1g-dev)) && git clone -b v1.6.44 --depth 1 https://github.com/pnggroup/libpng.git /tmp/libpng_src && cmake -B /tmp/libpng_src/build -S /tmp/libpng_src -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/tmp/linuxdeps -DCMAKE_INSTALL_LIBDIR=lib -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DPNG_SHARED=OFF -DPNG_STATIC=ON -DPNG_TESTS=OFF && cmake --build /tmp/libpng_src/build -j4 && cmake --install /tmp/libpng_src/build && git clone -b VER-2-13-3 --depth 1 https://github.com/freetype/freetype.git /tmp/freetype_src && cmake -B /tmp/freetype_src/build -S /tmp/freetype_src -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/tmp/linuxdeps -DCMAKE_INSTALL_LIBDIR=lib -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DCMAKE_PREFIX_PATH=/tmp/linuxdeps -DFT_REQUIRE_ZLIB=ON -DFT_REQUIRE_PNG=ON -DFT_DISABLE_BZIP2=ON -DFT_DISABLE_BROTLI=ON -DFT_DISABLE_HARFBUZZ=ON && cmake --build /tmp/freetype_src/build -j4 && cmake --install /tmp/freetype_src/build && cmake -S {project}/hbsb -B /tmp/hbsb_build -DCMAKE_BUILD_TYPE=Release && cmake --build /tmp/hbsb_build -j4"
 # HarfBuzz + SheenBidi (vendored in the repo) built ONCE per container into
 # static libraries by the last step above (hbsb/CMakeLists.txt) — every
 # wheel then links them instead of recompiling HarfBuzz; setup.py finds
 # them through DYNFONT_HBSB_DIR.
-environment = { DYNFONT_HBSB_DIR = "/tmp/hbsb_build" }
+environment = { DYNFONT_HBSB_DIR = "/tmp/hbsb_build", DYNFONT_DEPS_PREFIX = "/tmp/linuxdeps" }
 
 [tool.cibuildwheel.macos]
 # Homebrew's own prebuilt freetype/libpng turned out to be built against

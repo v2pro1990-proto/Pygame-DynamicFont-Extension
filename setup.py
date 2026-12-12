@@ -25,6 +25,12 @@ else:
     # Enable GCC/Clang -O3 Tree Auto-Vectorization (SSE on x86, NEON on ARM64) and Link-Time Optimization
     extra_compile_args = ["-O3", "-flto", "-fno-math-errno", "-fomit-frame-pointer"]
     extra_link_args     = ["-flto"]
+    if sys.platform.startswith("linux"):
+        # No debug info: Python's own CFLAGS add -g, which made the Linux
+        # _core.so ~10 MB (macOS ~3 MB, Windows ~2.4 MB). -g0 comes after it
+        # and wins; -s strips the symbol tables at link time. Code unchanged.
+        extra_compile_args.append("-g0")
+        extra_link_args.append("-s")
 
 SOURCES = [
     "dynamic_font/_core.pyx",
@@ -151,12 +157,11 @@ else:
     # does fully replace the default) still wouldn't touch a Homebrew
     # path that isn't part of pkg-config's own compiled-in default.
     #
-    # DYNFONT_DEPS_PREFIX, when set (see pyproject.toml's macOS before-all,
-    # which builds FreeType + libpng from source into a fixed prefix),
-    # bypasses pkg-config ENTIRELY for freetype/libpng — no ambiguity
-    # possible about which copy gets linked. Linux's before-all already
-    # installs FreeType to /usr directly (found automatically without
-    # needing this at all), so this only actually activates on macOS.
+    # DYNFONT_DEPS_PREFIX, when set (see pyproject.toml's macOS and Linux
+    # before-all, which build static FreeType + libpng from source into a
+    # fixed prefix), bypasses pkg-config ENTIRELY for freetype/libpng — no
+    # ambiguity possible about which copy gets linked, and no system libpng
+    # (CentOS 7's 1.5 on manylinux2014) ends up bundled next to the wheel.
     # ========================================================================
     _deps_prefix = os.environ.get("DYNFONT_DEPS_PREFIX", "")
 
@@ -164,6 +169,8 @@ else:
         include_dirs = [os.path.join(_deps_prefix, "include", "freetype2")]
         library_dirs = [os.path.join(_deps_prefix, "lib")]
         libraries = ["freetype", "png16", "z"]
+        if sys.platform.startswith("linux"):
+            libraries.append("m")   # the static libpng uses libm (pow, floor...)
     else:
         def _pkgconfig(flag, package):
             try:
@@ -249,7 +256,7 @@ extensions = [
 
 setup(
     name="dynamic_font",
-    version="1.2.4",
+    version="1.2.4.1",
     packages=["dynamic_font"],
     # Bundles dynamic_font/assets/fonts/** into the wheel — these are
     # ONLY the OFL-licensed Noto family fonts (Sans/CJK/Color Emoji),

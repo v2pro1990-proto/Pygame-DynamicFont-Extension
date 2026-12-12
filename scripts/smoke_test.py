@@ -10,6 +10,7 @@ one image to look at. Exits non-zero if anything fails.
 Used by .github/workflows/test_arm.yml on ARM machines.
 """
 import argparse
+import hashlib
 import os
 import platform
 import sys
@@ -74,6 +75,7 @@ colored = any(abs(c[0] - c[1]) > 40 or abs(c[1] - c[2]) > 40
               for c in (emoji.get_at((x, y)) for x in range(0, emoji.get_width(), 2)
                         for y in range(0, emoji.get_height(), 2)) if c[3] > 200)
 check("emoji", emoji, colored, "(color)" if colored else "(no color pixels!)")
+print(f"  emoji font   {font.get_debug_info('😀')[0].get('font')}")
 check("tags", font.render("HP <[color=(255,136,0)]/bold={120}> / 200, a < b", 28, WHITE))
 t1, t8 = font.render("<tnum={1111}>", 28, WHITE), font.render("<tnum={8888}>", 28, WHITE)
 check("tnum", t1, t1.get_width() == t8.get_width(), f"1111={t1.get_width()} 8888={t8.get_width()}")
@@ -86,6 +88,8 @@ after_s = font.render("^1Palette", 28, WHITE)
 check("palette", after_s, pygame.image.tobytes(after_s, "RGBA") != before, "(recolored after edit)")
 p1, p3 = pixel.render("Score: 12345", 20, WHITE), pixel.render("Score: 12345", 60, WHITE)
 check("pixel_font", p3, p3.get_height() == 3 * p1.get_height(), f"1x h={p1.get_height()} 3x h={p3.get_height()}")
+# Bitmap fonts use integer math only: this checksum should match on every machine.
+print(f"  pixel md5    {hashlib.md5(pygame.image.tobytes(p3, 'RGBA')).hexdigest()}")
 check("zero_config", default.render("Default font ẫ 😀", 28, WHITE))
 check("dynamic", font.render("FPS: 60 ẫ", 28, WHITE, dynamic=True))
 info = font.get_debug_info("aب")

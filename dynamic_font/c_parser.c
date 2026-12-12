@@ -10,6 +10,7 @@
 
 #define CP_TAG_CMD_MAX 64    /* longest tag command, e.g. "[aa];[size=128]/bolditalic" */
 #define CP_MAX_SIZE    1024  /* largest accepted inline font size */
+#define CP_MAX_TAG_STACK 16
 
 int cp_classify_script(uint32_t code) {
     if (code == 0x20 || code == 0x00A0) return 0;  /* Space */
@@ -229,6 +230,205 @@ static void parse_face_cmd(const char* raw_cmd, int cmd_len, char* out_face,
     cp_copy_str(out_face, p, 32);
 }
 
+
+/* Case-insensitive ASCII character comparison */
+static inline int cp_eq_ci(uint32_t a, char c) {
+    return tolower((unsigned char)a) == tolower((unsigned char)c);
+}
+
+/*
+ * Checks if codepoints at i start a noeffect block:
+ *   "noeffect={"
+ *   "/noeffect={"
+ *   "<noeffect={"
+ *   "</noeffect={"
+ * Returns characters to skip (>0), or 0 if not matched.
+ */
+static int match_noeffect_block_open(const uint32_t* cp, int len, int i, int* out_has_angle_bracket) {
+    int p = i;
+    *out_has_angle_bracket = 0;
+    if (p < len && cp[p] == '<') {
+        *out_has_angle_bracket = 1;
+        p++;
+    }
+    if (p < len && cp[p] == '/') p++;
+
+    if (p + 10 > len) return 0;
+    const char* target = "noeffect={";
+    for (int k = 0; k < 10; ++k) {
+        if (!cp_eq_ci(cp[p + k], target[k])) return 0;
+    }
+    return (p + 10) - i;
+}
+
+/*
+ * Checks if codepoints at i start an inline noeffect tag:
+ *   "<{noeffect}"
+ *   "</{noeffect}"
+ * Returns offset after '{noeffect}' (>0), or 0 if not matched.
+ */
+static int match_noeffect_inline_tag(const uint32_t* cp, int len, int i, int* out_has_slash) {
+    int p = i;
+    *out_has_slash = 0;
+    if (p >= len || cp[p] != '<') return 0;
+    p++;
+    if (p < len && cp[p] == '/') {
+        *out_has_slash = 1;
+        p++;
+    }
+
+    if (p + 10 > len) return 0;
+    if (cp[p] != '{') return 0;
+    const char* target = "noeffect}";
+    for (int k = 0; k < 9; ++k) {
+        if (!cp_eq_ci(cp[p + 1 + k], target[k])) return 0;
+    }
+    return (p + 10);
+}
+
+static inline int is_id_char(uint32_t c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+           (c >= '0' && c <= '9') || c == '_' || c == '.';
+}
+
+int cp_scan_color_vars(const uint32_t* text, int len, CP_VarSpan* out_spans, int max_spans) {
+    int i = 0;
+    int count = 0;
+
+    while (i < len && count < max_spans) {
+        /* 1. Skip noeffect blocks: noeffect={...}, /noeffect={...}, <noeffect={...}> */
+        int has_bracket = 0;
+        int noeff_skip = match_noeffect_block_open(text, len, i, &has_bracket);
+        if (noeff_skip > 0) {
+            i += noeff_skip;
+            int brace_depth = 1;
+            while (i < len && brace_depth > 0) {
+                uint32_t c = text[i];
+                if (c == '{') brace_depth++;
+                else if (c == '}') {
+                    brace_depth--;
+                    if (brace_depth == 0) {
+                        i++;
+                        if (has_bracket && i < len && text[i] == '>') i++;
+                        break;
+                    }
+                }
+                i++;
+            }
+            continue;
+        }
+
+        /* 2. Skip inline noeffect tags: <{noeffect}...={...}> */
+        int has_slash = 0;
+        int inline_skip = match_noeffect_inline_tag(text, len, i, &has_slash);
+        if (inline_skip > 0) {
+            i = inline_skip;
+            while (i < len) {
+                if (text[i] == '}' && i + 1 < len && text[i + 1] == '>') {
+                    i += 2;
+                    break;
+                }
+                i++;
+            }
+            continue;
+        }
+
+        /* 3. Check for tag open '<' ... '={' */
+        if (text[i] == '<') {
+            int eq_idx = -1;
+            int p = i + 1;
+            while (p < len && (p - i) <= CP_TAG_CMD_MAX) {
+                uint32_t c = text[p];
+                if (c == '<' || c == '>' || c == '{' || c == '}' || c > 127) break;
+                if (c == '=' && p + 1 < len && text[p + 1] == '{') {
+                    eq_idx = p;
+                    break;
+                }
+                p++;
+            }
+
+            if (eq_idx != -1) {
+                int cmd_start = (i + 1 < eq_idx && text[i + 1] == '/') ? (i + 2) : (i + 1);
+                p = cmd_start;
+                while (p < eq_idx && count < max_spans) {
+                    /* Match: color(NAME) */
+                    if (p + 6 <= eq_idx &&
+                        cp_eq_ci(text[p], 'c') &&
+                        cp_eq_ci(text[p+1], 'o') &&
+                        cp_eq_ci(text[p+2], 'l') &&
+                        cp_eq_ci(text[p+3], 'o') &&
+                        cp_eq_ci(text[p+4], 'r') &&
+                        text[p+5] == '(') {
+                        
+                        int v_start = p + 6;
+                        while (v_start < eq_idx && (text[v_start] == ' ' || text[v_start] == '\t')) v_start++;
+                        if (v_start < eq_idx && is_id_char(text[v_start]) && text[v_start] != '(') {
+                            int v_end = v_start;
+                            while (v_end < eq_idx && is_id_char(text[v_end])) v_end++;
+                            int v_close = v_end;
+                            while (v_close < eq_idx && (text[v_close] == ' ' || text[v_close] == '\t')) v_close++;
+                            if (v_close < eq_idx && text[v_close] == ')') {
+                                out_spans[count].start = v_start;
+                                out_spans[count].length = v_end - v_start;
+                                count++;
+                                p = v_close + 1;
+                                continue;
+                            }
+                        }
+                    }
+
+                    /* Match: [color=NAME] */
+                    if (text[p] == '[') {
+                        int cp_pos = p + 1;
+                        while (cp_pos < eq_idx && (text[cp_pos] == ' ' || text[cp_pos] == '\t')) cp_pos++;
+                        if (cp_pos + 6 <= eq_idx &&
+                            cp_eq_ci(text[cp_pos], 'c') &&
+                            cp_eq_ci(text[cp_pos+1], 'o') &&
+                            cp_eq_ci(text[cp_pos+2], 'l') &&
+                            cp_eq_ci(text[cp_pos+3], 'o') &&
+                            cp_eq_ci(text[cp_pos+4], 'r') &&
+                            text[cp_pos+5] == '=') {
+                            
+                            int v_start = cp_pos + 6;
+                            while (v_start < eq_idx && (text[v_start] == ' ' || text[v_start] == '\t')) v_start++;
+                            if (v_start < eq_idx && is_id_char(text[v_start]) && text[v_start] != '(') {
+                                int v_end = v_start;
+                                while (v_end < eq_idx && is_id_char(text[v_end])) v_end++;
+                                int v_close = v_end;
+                                while (v_close < eq_idx && (text[v_close] == ' ' || text[v_close] == '\t')) v_close++;
+                                if (v_close < eq_idx && text[v_close] == ']') {
+                                    out_spans[count].start = v_start;
+                                    out_spans[count].length = v_end - v_start;
+                                    count++;
+                                    p = v_close + 1;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    p++;
+                }
+                i = eq_idx + 2;
+                continue;
+            }
+        }
+        i++;
+    }
+    return count;
+}
+
+
+/* Internal stack frame for nested tag attribute inheritance */
+typedef struct {
+    char face[32];
+    int aa_toggle;
+    int size;
+    int tag_has_color;
+    CP_Color tag_color;
+    int tag_grad_id;
+    int tag_seq;
+} CPTagFrame;
+
 int cp_parse_text(
     const uint32_t* codepoints,
     int length,
@@ -244,27 +444,99 @@ int cp_parse_text(
     int clean_count = 0;
     int run_count = 0;
 
-    /* cur_color / cur_is_default: the ^X palette color (Rich Text v1).
-     * tag_color: a <color(...)> / [color=...] tag's color, which OVERRIDES
-     * ^X for the text it covers; ^X codes inside it are still tracked and
-     * take effect again once the tag closes. */
     CP_Color cur_color = default_color;
-    int cur_is_default = 1;   /* lets the caller swap in a gradient for untagged text */
-    int tag_has_color = 0;     /* 0 none, 1 tag_color, 2 gradient tag_grad_id */
+    int cur_is_default = 1;
+    int tag_has_color = 0;
     CP_Color tag_color = default_color;
     int tag_grad_id = 0;
-    int tag_seq = 0;           /* id of the open tag (0 = none); runs of one tag share it */
+    int tag_seq = 0;
     int tag_counter = 0;
     char cur_face[32];
     cp_copy_str(cur_face, default_face ? default_face : "", 32);
     int cur_aa_toggle = 0;
-    int cur_size = 0;         /* 0 = the render() call's size */
+    int cur_size = 0;
+
+    CPTagFrame tag_stack[CP_MAX_TAG_STACK];
+    int tag_depth = 0;
 
     int cur_run_start = 0;
     int cur_run_len = 0;
     int cur_script = -1;
 
     while (i < length) {
+        /* A. Check for noeffect block: noeffect={...}, /noeffect={...}, <noeffect={...}> */
+        int has_bracket = 0;
+        int noeff_skip = match_noeffect_block_open(codepoints, length, i, &has_bracket);
+        if (noeff_skip > 0) {
+            i += noeff_skip;
+            int brace_depth = 1;
+            while (i < length && brace_depth > 0) {
+                uint32_t c = codepoints[i];
+                if (c == '{') {
+                    brace_depth++;
+                    if (cur_run_len == 0) cur_script = 7;
+                    out_clean_chars[clean_count++] = c;
+                    cur_run_len++;
+                    i++;
+                } else if (c == '}') {
+                    brace_depth--;
+                    if (brace_depth == 0) {
+                        i++;
+                        if (has_bracket && i < length && codepoints[i] == '>') {
+                            i++;
+                        }
+                        break;
+                    }
+                    if (cur_run_len == 0) cur_script = 7;
+                    out_clean_chars[clean_count++] = c;
+                    cur_run_len++;
+                    i++;
+                } else {
+                    if (cp_is_ignorable(c)) {
+                        i++;
+                        continue;
+                    }
+                    if (cur_run_len == 0) cur_script = 7;
+                    out_clean_chars[clean_count++] = c;
+                    cur_run_len++;
+                    i++;
+                }
+            }
+            continue;
+        }
+
+        /* B. Check for inline tag escape: <{noeffect}...={...}> or </{noeffect}... */
+        int has_slash = 0;
+        int inline_skip = match_noeffect_inline_tag(codepoints, length, i, &has_slash);
+        if (inline_skip > 0) {
+            if (cur_run_len == 0) cur_script = 7;
+            out_clean_chars[clean_count++] = '<';
+            cur_run_len++;
+            if (has_slash) {
+                out_clean_chars[clean_count++] = '/';
+                cur_run_len++;
+            }
+            i = inline_skip;
+
+            /* Emit inner tag syntax literally as text until closing '}>' */
+            while (i < length) {
+                if (codepoints[i] == '}' && i + 1 < length && codepoints[i + 1] == '>') {
+                    out_clean_chars[clean_count++] = '}';
+                    out_clean_chars[clean_count++] = '>';
+                    cur_run_len += 2;
+                    i += 2;
+                    break;
+                }
+                uint32_t c = codepoints[i];
+                if (!cp_is_ignorable(c)) {
+                    out_clean_chars[clean_count++] = c;
+                    cur_run_len++;
+                }
+                i++;
+            }
+            continue;
+        }
+
         uint32_t ch = codepoints[i];
 
         /* 1. Dynamic Color Tag ^X */
@@ -274,8 +546,6 @@ int cp_parse_text(
             int is_palette = (cmd < 256 && palette && palette[cmd].is_set);
 
             if (is_reset || is_palette) {
-                /* Inside a color tag the visible color doesn't change, so
-                 * the run needn't be split. */
                 if (cur_run_len > 0 && run_count < max_runs && !tag_has_color) {
                     out_runs[run_count].start = cur_run_start;
                     out_runs[run_count].length = cur_run_len;
@@ -309,10 +579,6 @@ int cp_parse_text(
         if (ch == '<') {
             int eq_idx = -1;
             for (int k = i + 1; k < length && (k - i) < CP_TAG_CMD_MAX; ++k) {
-                /* A tag command is plain ASCII with no '<': this '<' is just
-                 * text ("a < b", "Giá < 5đ") and a tag further on starts at
-                 * its own '<'. (Scanning on used to take the text in between
-                 * as the tag command — non-ASCII bytes there crashed render().) */
                 if (codepoints[k] == '<' || codepoints[k] > 127) break;
                 if (codepoints[k] == '=' && (k + 1) < length && codepoints[k + 1] == '{') {
                     eq_idx = k;
@@ -338,7 +604,6 @@ int cp_parse_text(
                 }
 
                 int start_offset = (i + 1 < length && codepoints[i + 1] == '/') ? (i + 2) : (i + 1);
-                int cmd_len = eq_idx - start_offset;
                 char raw_cmd[CP_TAG_CMD_MAX];
                 int c_idx = 0;
                 for (int k = start_offset; k < eq_idx && c_idx < CP_TAG_CMD_MAX - 1; ++k) {
@@ -355,14 +620,31 @@ int cp_parse_text(
                 parse_face_cmd(raw_cmd, c_idx, parsed_face, &parsed_aa, &parsed_size,
                                &parsed_has_color, &parsed_color, &parsed_grad_id);
 
+                if (tag_depth < CP_MAX_TAG_STACK) {
+                    cp_copy_str(tag_stack[tag_depth].face, cur_face, 32);
+                    tag_stack[tag_depth].aa_toggle = cur_aa_toggle;
+                    tag_stack[tag_depth].size = cur_size;
+                    tag_stack[tag_depth].tag_has_color = tag_has_color;
+                    tag_stack[tag_depth].tag_color = tag_color;
+                    tag_stack[tag_depth].tag_grad_id = tag_grad_id;
+                    tag_stack[tag_depth].tag_seq = tag_seq;
+                    tag_depth++;
+                }
+
                 if (parsed_face[0] != '\0') {
                     cp_copy_str(cur_face, parsed_face, 32);
                 }
-                cur_aa_toggle = parsed_aa;
-                cur_size = parsed_size;
-                tag_has_color = parsed_has_color;
-                if (parsed_has_color == 1) tag_color = parsed_color;
-                if (parsed_has_color == 2) tag_grad_id = parsed_grad_id;
+                if (parsed_aa != 0) {
+                    cur_aa_toggle |= parsed_aa;
+                }
+                if (parsed_size > 0) {
+                    cur_size = parsed_size;
+                }
+                if (parsed_has_color > 0) {
+                    tag_has_color = parsed_has_color;
+                    if (parsed_has_color == 1) tag_color = parsed_color;
+                    if (parsed_has_color == 2) tag_grad_id = parsed_grad_id;
+                }
                 tag_seq = ++tag_counter;
 
                 i = eq_idx + 2;
@@ -387,11 +669,24 @@ int cp_parse_text(
                 cur_run_start = clean_count;
                 cur_run_len = 0;
             }
-            cp_copy_str(cur_face, default_face ? default_face : "", 32);
-            cur_aa_toggle = 0;
-            cur_size = 0;
-            tag_has_color = 0;
-            tag_seq = 0;
+
+            if (tag_depth > 0) {
+                tag_depth--;
+                cp_copy_str(cur_face, tag_stack[tag_depth].face, 32);
+                cur_aa_toggle = tag_stack[tag_depth].aa_toggle;
+                cur_size = tag_stack[tag_depth].size;
+                tag_has_color = tag_stack[tag_depth].tag_has_color;
+                tag_color = tag_stack[tag_depth].tag_color;
+                tag_grad_id = tag_stack[tag_depth].tag_grad_id;
+                tag_seq = tag_stack[tag_depth].tag_seq;
+            } else {
+                cp_copy_str(cur_face, default_face ? default_face : "", 32);
+                cur_aa_toggle = 0;
+                cur_size = 0;
+                tag_has_color = 0;
+                tag_seq = 0;
+            }
+
             i += 2;
             continue;
         }
@@ -402,9 +697,7 @@ int cp_parse_text(
             continue;
         }
 
-        /* 5. Plain character. Runs here are STYLE runs only (tags / ^X
-         * colors) in logical order: direction, script and visual order
-         * come from cp_itemize() (UAX #9 + UAX #24 via SheenBidi). */
+        /* 5. Plain character */
         if (cur_run_len == 0) {
             cur_script = 7;
         }
@@ -432,6 +725,15 @@ int cp_parse_text(
     return run_count;
 }
 
+/* Internal stack frame for debug token tag tracing */
+typedef struct {
+    char face[32];
+    int size;
+    int has_color;
+    CP_Color color;
+    int grad_id;
+} CPDebugTagFrame;
+
 int cp_parse_debug(
     const uint32_t* codepoints,
     int length,
@@ -449,7 +751,140 @@ int cp_parse_debug(
     int tag_grad_id = 0;
     cp_copy_str(cur_face, default_face ? default_face : "", 32);
 
+    CPDebugTagFrame tag_stack[CP_MAX_TAG_STACK];
+    int tag_depth = 0;
+
     while (i < length && token_count < max_tokens) {
+        /* A. Check for noeffect block */
+        int has_bracket = 0;
+        int noeff_skip = match_noeffect_block_open(codepoints, length, i, &has_bracket);
+        if (noeff_skip > 0) {
+            i += noeff_skip;
+            int brace_depth = 1;
+            while (i < length && brace_depth > 0 && token_count < max_tokens) {
+                uint32_t c = codepoints[i];
+                if (c == '{') {
+                    brace_depth++;
+                    out_tokens[token_count].codepoint = c;
+                    out_tokens[token_count].is_tag = 0;
+                    out_tokens[token_count].script_group = cp_classify_script(c);
+                    out_tokens[token_count].size = cur_size;
+                    out_tokens[token_count].has_color = tag_has_color;
+                    out_tokens[token_count].color = tag_color;
+                    out_tokens[token_count].grad_id = (tag_has_color == 2) ? tag_grad_id : 0;
+                    cp_copy_str(out_tokens[token_count].active_face, cur_face, 32);
+                    cp_copy_str(out_tokens[token_count].tag_type, "-", 32);
+                    token_count++;
+                    i++;
+                } else if (c == '}') {
+                    brace_depth--;
+                    if (brace_depth == 0) {
+                        i++;
+                        if (has_bracket && i < length && codepoints[i] == '>') i++;
+                        break;
+                    }
+                    out_tokens[token_count].codepoint = c;
+                    out_tokens[token_count].is_tag = 0;
+                    out_tokens[token_count].script_group = cp_classify_script(c);
+                    out_tokens[token_count].size = cur_size;
+                    out_tokens[token_count].has_color = tag_has_color;
+                    out_tokens[token_count].color = tag_color;
+                    out_tokens[token_count].grad_id = (tag_has_color == 2) ? tag_grad_id : 0;
+                    cp_copy_str(out_tokens[token_count].active_face, cur_face, 32);
+                    cp_copy_str(out_tokens[token_count].tag_type, "-", 32);
+                    token_count++;
+                    i++;
+                } else {
+                    out_tokens[token_count].codepoint = c;
+                    out_tokens[token_count].is_tag = 0;
+                    out_tokens[token_count].script_group = cp_classify_script(c);
+                    out_tokens[token_count].size = cur_size;
+                    out_tokens[token_count].has_color = tag_has_color;
+                    out_tokens[token_count].color = tag_color;
+                    out_tokens[token_count].grad_id = (tag_has_color == 2) ? tag_grad_id : 0;
+                    cp_copy_str(out_tokens[token_count].active_face, cur_face, 32);
+                    cp_copy_str(out_tokens[token_count].tag_type, "-", 32);
+                    token_count++;
+                    i++;
+                }
+            }
+            continue;
+        }
+
+        /* B. Check for inline tag escape */
+        int has_slash = 0;
+        int inline_skip = match_noeffect_inline_tag(codepoints, length, i, &has_slash);
+        if (inline_skip > 0) {
+            if (token_count < max_tokens) {
+                out_tokens[token_count].codepoint = '<';
+                out_tokens[token_count].is_tag = 0;
+                out_tokens[token_count].script_group = cp_classify_script('<');
+                out_tokens[token_count].size = cur_size;
+                out_tokens[token_count].has_color = tag_has_color;
+                out_tokens[token_count].color = tag_color;
+                out_tokens[token_count].grad_id = (tag_has_color == 2) ? tag_grad_id : 0;
+                cp_copy_str(out_tokens[token_count].active_face, cur_face, 32);
+                cp_copy_str(out_tokens[token_count].tag_type, "-", 32);
+                token_count++;
+            }
+            if (has_slash && token_count < max_tokens) {
+                out_tokens[token_count].codepoint = '/';
+                out_tokens[token_count].is_tag = 0;
+                out_tokens[token_count].script_group = cp_classify_script('/');
+                out_tokens[token_count].size = cur_size;
+                out_tokens[token_count].has_color = tag_has_color;
+                out_tokens[token_count].color = tag_color;
+                out_tokens[token_count].grad_id = (tag_has_color == 2) ? tag_grad_id : 0;
+                cp_copy_str(out_tokens[token_count].active_face, cur_face, 32);
+                cp_copy_str(out_tokens[token_count].tag_type, "-", 32);
+                token_count++;
+            }
+            i = inline_skip;
+
+            while (i < length && token_count < max_tokens) {
+                if (codepoints[i] == '}' && i + 1 < length && codepoints[i + 1] == '>') {
+                    out_tokens[token_count].codepoint = '}';
+                    out_tokens[token_count].is_tag = 0;
+                    out_tokens[token_count].script_group = cp_classify_script('}');
+                    out_tokens[token_count].size = cur_size;
+                    out_tokens[token_count].has_color = tag_has_color;
+                    out_tokens[token_count].color = tag_color;
+                    out_tokens[token_count].grad_id = (tag_has_color == 2) ? tag_grad_id : 0;
+                    cp_copy_str(out_tokens[token_count].active_face, cur_face, 32);
+                    cp_copy_str(out_tokens[token_count].tag_type, "-", 32);
+                    token_count++;
+
+                    if (token_count < max_tokens) {
+                        out_tokens[token_count].codepoint = '>';
+                        out_tokens[token_count].is_tag = 0;
+                        out_tokens[token_count].script_group = cp_classify_script('>');
+                        out_tokens[token_count].size = cur_size;
+                        out_tokens[token_count].has_color = tag_has_color;
+                        out_tokens[token_count].color = tag_color;
+                        out_tokens[token_count].grad_id = (tag_has_color == 2) ? tag_grad_id : 0;
+                        cp_copy_str(out_tokens[token_count].active_face, cur_face, 32);
+                        cp_copy_str(out_tokens[token_count].tag_type, "-", 32);
+                        token_count++;
+                    }
+                    i += 2;
+                    break;
+                }
+                uint32_t c = codepoints[i];
+                out_tokens[token_count].codepoint = c;
+                out_tokens[token_count].is_tag = 0;
+                out_tokens[token_count].script_group = cp_classify_script(c);
+                out_tokens[token_count].size = cur_size;
+                out_tokens[token_count].has_color = tag_has_color;
+                out_tokens[token_count].color = tag_color;
+                out_tokens[token_count].grad_id = (tag_has_color == 2) ? tag_grad_id : 0;
+                cp_copy_str(out_tokens[token_count].active_face, cur_face, 32);
+                cp_copy_str(out_tokens[token_count].tag_type, "-", 32);
+                token_count++;
+                i++;
+            }
+            continue;
+        }
+
         uint32_t ch = codepoints[i];
 
         /* 1. Tag Color ^X */
@@ -483,10 +918,6 @@ int cp_parse_debug(
         if (ch == '<') {
             int eq_idx = -1;
             for (int k = i + 1; k < length && (k - i) < CP_TAG_CMD_MAX; ++k) {
-                /* A tag command is plain ASCII with no '<': this '<' is just
-                 * text ("a < b", "Giá < 5đ") and a tag further on starts at
-                 * its own '<'. (Scanning on used to take the text in between
-                 * as the tag command — non-ASCII bytes there crashed render().) */
                 if (codepoints[k] == '<' || codepoints[k] > 127) break;
                 if (codepoints[k] == '=' && (k + 1) < length && codepoints[k + 1] == '{') {
                     eq_idx = k;
@@ -496,7 +927,6 @@ int cp_parse_debug(
 
             if (eq_idx != -1) {
                 int start_offset = (i + 1 < length && codepoints[i + 1] == '/') ? (i + 2) : (i + 1);
-                int cmd_len = eq_idx - start_offset;
                 char raw_cmd[CP_TAG_CMD_MAX];
                 int c_idx = 0;
                 for (int k = start_offset; k < eq_idx && c_idx < CP_TAG_CMD_MAX - 1; ++k) {
@@ -513,13 +943,26 @@ int cp_parse_debug(
                 parse_face_cmd(raw_cmd, c_idx, parsed_face, &parsed_aa, &parsed_size,
                                &parsed_has_color, &parsed_color, &parsed_grad_id);
 
+                if (tag_depth < CP_MAX_TAG_STACK) {
+                    cp_copy_str(tag_stack[tag_depth].face, cur_face, 32);
+                    tag_stack[tag_depth].size = cur_size;
+                    tag_stack[tag_depth].has_color = tag_has_color;
+                    tag_stack[tag_depth].color = tag_color;
+                    tag_stack[tag_depth].grad_id = tag_grad_id;
+                    tag_depth++;
+                }
+
                 if (parsed_face[0] != '\0') {
                     cp_copy_str(cur_face, parsed_face, 32);
                 }
-                cur_size = parsed_size;
-                tag_has_color = parsed_has_color;
-                if (parsed_has_color == 1) tag_color = parsed_color;
-                if (parsed_has_color == 2) tag_grad_id = parsed_grad_id;
+                if (parsed_size > 0) {
+                    cur_size = parsed_size;
+                }
+                if (parsed_has_color > 0) {
+                    tag_has_color = parsed_has_color;
+                    if (parsed_has_color == 1) tag_color = parsed_color;
+                    if (parsed_has_color == 2) tag_grad_id = parsed_grad_id;
+                }
 
                 out_tokens[token_count].codepoint = 0;
                 out_tokens[token_count].is_tag = 1;
@@ -546,14 +989,23 @@ int cp_parse_debug(
 
         /* 3. Tag Face Close }> */
         if (ch == '}' && i + 1 < length && codepoints[i + 1] == '>') {
-            cp_copy_str(cur_face, default_face ? default_face : "", 32);
-            cur_size = 0;
-            tag_has_color = 0;
+            if (tag_depth > 0) {
+                tag_depth--;
+                cp_copy_str(cur_face, tag_stack[tag_depth].face, 32);
+                cur_size = tag_stack[tag_depth].size;
+                tag_has_color = tag_stack[tag_depth].has_color;
+                tag_color = tag_stack[tag_depth].color;
+                tag_grad_id = tag_stack[tag_depth].grad_id;
+            } else {
+                cp_copy_str(cur_face, default_face ? default_face : "", 32);
+                cur_size = 0;
+                tag_has_color = 0;
+            }
 
             out_tokens[token_count].codepoint = 0;
             out_tokens[token_count].is_tag = 1;
             out_tokens[token_count].script_group = -1;
-            out_tokens[token_count].size = 0;
+            out_tokens[token_count].size = cur_size;
             out_tokens[token_count].has_color = tag_has_color;
             out_tokens[token_count].color = tag_color;
             out_tokens[token_count].grad_id = (tag_has_color == 2) ? tag_grad_id : 0;

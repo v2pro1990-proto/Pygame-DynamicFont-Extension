@@ -289,7 +289,7 @@ dynamic_font.SYNC_FONT_SIZE = True # .dfbmp primary fonts: characters from the f
 dynamic_font.is_scanning() # Read-Only API, to report the status of system font scanning
 ```
 ```python
-dynamic_font.get_engine_version() # Returns the current engine version string, e.g. "v1.2.4-release"
+dynamic_font.get_engine_version() # Returns the current engine version string, e.g. "v1.2.4.1-release"
 ```
 
 ## Technical Comparison

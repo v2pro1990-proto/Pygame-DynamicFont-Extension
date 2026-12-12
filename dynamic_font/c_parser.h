@@ -44,6 +44,20 @@ typedef struct {
 #define CP_DIR_FORCE_LTR  1
 #define CP_DIR_FORCE_RTL  2
 
+
+typedef struct {
+    int start;      /* Offset index where variable name starts */
+    int length;     /* Length of the variable name */
+} CP_VarSpan;
+
+/*
+ * Scans text for variable names inside color tags (e.g. color(ORANGE), [color=GRAD1]),
+ * automatically skipping any tags inside noeffect blocks.
+ * Returns the count of variable spans found.
+ */
+int cp_scan_color_vars(const uint32_t* text, int len, CP_VarSpan* out_spans, int max_spans);
+
+
 typedef struct {
     uint32_t codepoint;       /* 0 if this is a tag */
     int is_tag;               /* 1: is a tag, 0: is a character */

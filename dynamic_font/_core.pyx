@@ -14,6 +14,7 @@ import os, json
 import io
 import sys
 import time
+import ctypes
 import shutil
 import types
 import re
@@ -78,12 +79,12 @@ cdef double _EMOJI_TOP_COMPENSATION = 0.20  # 0.10 + 0.15 — the +0.15 absorbs 
                                 # the same visual result as before that fix.
 MAX_TEXT_CACHE = 1200
 MAX_GLYPH_CACHE = 4096     # rasterized glyph bitmaps, shared by every color (~0.5KB each at UI sizes)
-MAX_FONT_OBJ_CACHE = 256    # distinct (path,index,size,face) font-object combos
-MAX_PATH_CACHE     = 4000   # distinct (char,face) -> font-path resolutions
-MAX_EMOJI_CACHE    = 512    # rendered color-emoji glyph surfaces
-MAX_SHAPE_CACHE    = 1024   # HarfBuzz shaping results per (run text, font)
-MAX_LAYOUT_CACHE   = 1024   # laid-out runs (glyph positions + bitmaps), color-independent
-MAX_RUNS_CACHE     = 512    # parsed lines: tags + BiDi + script + font split -> runs
+cdef int MAX_FONT_OBJ_CACHE = 256    # distinct (path,index,size,face) font-object combos
+cdef int MAX_PATH_CACHE     = 4000   # distinct (char,face) -> font-path resolutions
+cdef int MAX_EMOJI_CACHE    = 512    # rendered color-emoji glyph surfaces
+cdef int MAX_SHAPE_CACHE    = 1024   # HarfBuzz shaping results per (run text, font)
+cdef int MAX_LAYOUT_CACHE   = 1024   # laid-out runs (glyph positions + bitmaps), color-independent
+cdef int MAX_RUNS_CACHE     = 512    # parsed lines: tags + BiDi + script + font split -> runs
 
 #======================================================================
 """This variable is an API that informs the main game program that it is scanning for fonts in the system.
@@ -234,7 +235,6 @@ cdef bint _IS_WIN = sys.platform == "win32"
 
 def _win_short_path(str path):
     """8.3 short form of an existing Windows path (pure ASCII), or None."""
-    import ctypes
     cdef int n
     try:
         buf = ctypes.create_unicode_buffer(1024)
@@ -586,6 +586,13 @@ cdef extern from "c_parser.h":
         unsigned char b
         unsigned char is_set
 
+
+    ctypedef struct CP_VarSpan:
+        int start
+        int length
+
+    int cp_scan_color_vars(const unsigned int* text, int len, CP_VarSpan* out_spans, int max_spans) nogil
+
     ctypedef struct CP_Run:
         int start
         int length
@@ -707,22 +714,25 @@ def get_harfbuzz_version():
 
 
 cpdef get_engine_version(bint include_cython=False):
-    cdef unsigned char hex_bytes[15]
+    cdef unsigned char hex_bytes[18]
     hex_bytes[0] = 0x76
     hex_bytes[1] = 0x31
     hex_bytes[2] = 0x2e
     hex_bytes[3] = 0x32
     hex_bytes[4] = 0x2e
     hex_bytes[5] = 0x34
-    hex_bytes[6] = 0x2d
-    hex_bytes[7] = 0x72
-    hex_bytes[8] = 0x65
-    hex_bytes[9] = 0x6c
-    hex_bytes[10] = 0x65
-    hex_bytes[11] = 0x61
-    hex_bytes[12] = 0x73
-    hex_bytes[13] = 0x65
-    hex_bytes[14] = 0x00
+    hex_bytes[6] = 0x2e
+    hex_bytes[7] = 0x31
+    hex_bytes[8] = 0x2d
+    hex_bytes[9] = 0x70
+    hex_bytes[10] = 0x72
+    hex_bytes[11] = 0x65
+    hex_bytes[12] = 0x76
+    hex_bytes[13] = 0x69
+    hex_bytes[14] = 0x65
+    hex_bytes[15] = 0x77
+    hex_bytes[16] = 0x32
+    hex_bytes[17] = 0x00
     cdef str version = bytes(hex_bytes).decode('utf-8')
 
     if not include_cython:
@@ -1202,7 +1212,7 @@ cdef class Gradient:
                       if v not in _GRADIENT_RECENT and v not in _GRADIENT_HANDLES]:
                 del _GRADIENT_KEY_HANDLE[k]
 
-        n = len(parsed)
+        n = <int>len(parsed)
         stops = <GradColor*>malloc(n * sizeof(GradColor))
         if stops == NULL:
             raise MemoryError()
@@ -1302,11 +1312,6 @@ gradient = Gradient
 # result is what render()'s caches are keyed on, so changing the variable's
 # value changes the rendered color.
 # ---------------------------------------------------------------------------
-cdef str _NAME = r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*"
-_TAG_CMD_RE = re.compile(r"<[^<>{}]{1,64}?=\{")
-_COLOR_NAME_RE = re.compile(
-    r"((?i:color)\(\s*)(" + _NAME + r")(\s*\))"            # color(NAME)
-    r"|(\[\s*(?i:color)\s*=\s*)(" + _NAME + r")(\s*\])")  # [color=NAME]
 _WARNED_COLOR_NAMES = set()
 
 cdef object _lookup_name(str dotted, object frame):
@@ -1344,22 +1349,46 @@ cdef object _color_tag_value(object value):
 _COLOR_TEMPLATES = {}
 cdef int _COLOR_TEMPLATES_MAX = 4096
 
+
 cdef object _build_color_template(str text):
-    cdef list parts = [], names = []
-    cdef Py_ssize_t pos = 0, tag_start, a, b
-    cdef int grp
-    for tag_m in _TAG_CMD_RE.finditer(text):
-        tag_start = tag_m.start()
-        for m in _COLOR_NAME_RE.finditer(tag_m.group(0)):
-            grp = 2 if m.group(2) else 5
-            a = tag_start + m.start(grp)
-            b = tag_start + m.end(grp)
-            parts.append(text[pos:a])
-            names.append(m.group(grp))
-            pos = b
-    if not names:
+    """Zero-regex color template builder powered by C scanner.
+    Safely ignores any tags inside noeffect blocks."""
+    cdef Py_ssize_t n = len(text), last_pos = 0, s, l
+    if n == 0:
         return None
-    parts.append(text[pos:])
+
+    cdef unsigned int stack_cp[256]
+    cdef unsigned int* cp_buf = stack_cp
+    cdef bint heap_cp = False
+    cdef Py_ssize_t idx
+
+    if n > 256:
+        cp_buf = <unsigned int*>malloc(n * sizeof(unsigned int))
+        if cp_buf == NULL:
+            raise MemoryError()
+        heap_cp = True
+
+    for idx in range(n):
+        cp_buf[idx] = <unsigned int>ord(text[idx])
+
+    cdef CP_VarSpan stack_spans[32]
+    cdef int count = cp_scan_color_vars(cp_buf, <int>n, stack_spans, 32)
+
+    if heap_cp:
+        free(cp_buf)
+
+    if count <= 0:
+        return None
+
+    cdef list parts = [], names = []
+    cdef int k
+    for k in range(count):
+        s = stack_spans[k].start
+        l = stack_spans[k].length
+        parts.append(text[last_pos:s])
+        names.append(text[s : s + l])
+        last_pos = s + l
+    parts.append(text[last_pos:])
     return (tuple(parts), tuple(names))
 
 cdef str _expand_color_names(str text, object frame):
@@ -3184,7 +3213,7 @@ cdef class DynamicFont:
                     line.append((lay, run[2], run[7]))
 
             # ---- shared baseline (as render() does for one line) ----
-            n_line = len(line)
+            n_line = <int>len(line)
             line_base = main_base
             for k in range(n_line):
                 lay = <_RunLayout>line[k][0]
@@ -3233,7 +3262,7 @@ cdef class DynamicFont:
 
         surf_h = block_h if block_h > 0 else 1
         final_surf = pygame.Surface((block_w, surf_h), pygame.SRCALPHA)
-        n_line = len(lays)
+        n_line = <int>len(lays)
         if n_line == 0:
             return final_surf
 
